@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# Suppress verbose TensorFlow C++ INFO logs before importing TensorFlow
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+import joblib
+import librosa
+import numpy as np
+import soundfile as sf
+import tensorflow as tf
+from PIL import Image, ImageOps, UnidentifiedImageError
+from werkzeug.datastructures import FileStorage
+from werkzeug.utils import secure_filename
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODELS_DIR = BASE_DIR / "models"
+
+IMAGE_MODEL_PATH = MODELS_DIR / "deepfake_model.keras"
+AUDIO_MODEL_PATH = MODELS_DIR / "audio_deepfake_model.keras"
+AUDIO_SCALER_PATH = MODELS_DIR / "audio_scaler.pkl"
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif"}
+ALLOWED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".webm", ".opus"}
+
+MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_AUDIO_BYTES = 30 * 1024 * 1024  # 30 MB
+
+CLASS_NAMES = ("fake", "real")  # 0 -> fake, 1 -> real (verified from both notebooks)
+
+
+class ServiceError(Exception):
+    """Structured error carrying an HTTP status code and machine-readable code."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "BAD_REQUEST",
+        status_code: int = 400,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.hint = hint
+
+
+def _find_ffmpeg() -> str | None:
+    """Locate ffmpeg executable from PATH or common Windows WinGet package locations."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    winget_root = Path.home() / "AppData/Local/Microsoft/WinGet/Packages"
+    if winget_root.exists():
+        for exe in winget_root.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"):
+            if exe.is_file():
+                return str(exe)
+    return None
+
+
+class DeepfakeModelService:
+    """Loads image and audio Keras models once and serves thread-safe predictions."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._load_error: str | None = None
+        self.image_model: tf.keras.Model | None = None
+        self.audio_model: tf.keras.Model | None = None
+        self.audio_scaler: Any = None
+        self.ffmpeg_path: str | None = _find_ffmpeg()
+
+    def load_models(self) -> None:
+        """Load both Keras models and the audio StandardScaler, then warm them up."""
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            try:
+                for required_path in (IMAGE_MODEL_PATH, AUDIO_MODEL_PATH, AUDIO_SCALER_PATH):
+                    if not required_path.exists():
+                        raise FileNotFoundError(f"Required model artifact missing: {required_path}")
+
+                self.image_model = tf.keras.models.load_model(IMAGE_MODEL_PATH)
+                self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
+                self.audio_scaler = joblib.load(AUDIO_SCALER_PATH)
+
+                # Warm up graphs so the first API request has low latency
+                self.image_model.predict(np.zeros((1, 128, 128, 3), dtype=np.float32), verbose=0)
+                self.audio_model.predict(np.zeros((1, 40), dtype=np.float32), verbose=0)
+
+                self._loaded = True
+                self._load_error = None
+            except Exception as exc:
+                self._load_error = str(exc)
+                raise ServiceError(
+                    message=f"Failed to initialize deepfake detection models: {exc}",
+                    code="MODEL_LOAD_FAILED",
+                    status_code=500,
+                    hint="Verify that files inside the 'models/' directory are intact.",
+                ) from exc
+
+    def health_status(self) -> dict[str, Any]:
+        """Return model readiness and supported format metadata."""
+        return {
+            "status": "ready" if self._loaded else "error",
+            "models_loaded": self._loaded,
+            "load_error": self._load_error,
+            "tensorflow_version": tf.__version__,
+            "ffmpeg_available": bool(self.ffmpeg_path),
+            "models": {
+                "image": {
+                    "loaded": self.image_model is not None,
+                    "artifact": IMAGE_MODEL_PATH.name,
+                    "input_shape": [128, 128, 3],
+                    "supported_extensions": sorted(ALLOWED_IMAGE_EXTENSIONS),
+                    "max_size_mb": MAX_IMAGE_BYTES // (1024 * 1024),
+                },
+                "audio": {
+                    "loaded": self.audio_model is not None and self.audio_scaler is not None,
+                    "artifact": AUDIO_MODEL_PATH.name,
+                    "scaler": AUDIO_SCALER_PATH.name,
+                    "input_features": 40,
+                    "sample_rate": 22050,
+                    "analysis_duration_sec": 3,
+                    "supported_extensions": sorted(ALLOWED_AUDIO_EXTENSIONS),
+                    "max_size_mb": MAX_AUDIO_BYTES // (1024 * 1024),
+                },
+            },
+        }
+
+    @staticmethod
+    def _validate_upload(
+        file_storage: FileStorage | None,
+        allowed_extensions: set[str],
+        max_bytes: int,
+        media_label: str,
+    ) -> tuple[str, str, bytes]:
+        if file_storage is None or not file_storage.filename:
+            raise ServiceError(
+                message=f"No {media_label} file was provided in the request.",
+                code="MISSING_FILE",
+                status_code=400,
+                hint=f"Attach a valid {media_label} file using the 'file' form field.",
+            )
+
+        raw_name = file_storage.filename
+        safe_name = secure_filename(raw_name) or f"upload{Path(raw_name).suffix.lower()}"
+        ext = Path(raw_name).suffix.lower()
+
+        if ext not in allowed_extensions:
+            supported = ", ".join(sorted(allowed_extensions))
+            raise ServiceError(
+                message=f"Unsupported {media_label} format '{ext or 'unknown'}'.",
+                code="UNSUPPORTED_FORMAT",
+                status_code=415,
+                hint=f"Please upload one of: {supported}",
+            )
+
+        payload = file_storage.read()
+        if not payload:
+            raise ServiceError(
+                message=f"The uploaded {media_label} file '{safe_name}' is empty (0 bytes).",
+                code="EMPTY_FILE",
+                status_code=400,
+                hint="Choose a non-empty media file and try again.",
+            )
+
+        if len(payload) > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            raise ServiceError(
+                message=f"{media_label.capitalize()} file exceeds the {limit_mb} MB size limit.",
+                code="FILE_TOO_LARGE",
+                status_code=413,
+                hint=f"Compress or trim the file to under {limit_mb} MB.",
+            )
+
+        return safe_name, ext, payload
+
+    def predict_image(self, file_storage: FileStorage | None) -> dict[str, Any]:
+        """Preprocess an uploaded image to 128x128 RGB [0, 255] and classify Real vs Fake."""
+        self.load_models()
+        safe_name, ext, payload = self._validate_upload(
+            file_storage, ALLOWED_IMAGE_EXTENSIONS, MAX_IMAGE_BYTES, "image"
+        )
+
+        started = time.perf_counter()
+        try:
+            from io import BytesIO
+
+            with Image.open(BytesIO(payload)) as img:
+                orig_format = img.format or ext.lstrip(".").upper()
+                img_transposed = ImageOps.exif_transpose(img)
+                orig_width, orig_height = img_transposed.size
+                if orig_width < 8 or orig_height < 8:
+                    raise ServiceError(
+                        message="Image dimensions are too small for reliable analysis.",
+                        code="IMAGE_TOO_SMALL",
+                        status_code=400,
+                        hint="Use an image at least 32x32 pixels in size.",
+                    )
+
+                rgb_img = img_transposed.convert("RGB")
+                resized = rgb_img.resize((128, 128), Image.Resampling.BILINEAR)
+                # Model begins with Rescaling(1./127.5, offset=-1), so input stays in [0, 255] float32.
+                tensor = np.expand_dims(np.asarray(resized, dtype=np.float32), axis=0)
+        except ServiceError:
+            raise
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ServiceError(
+                message="The uploaded file could not be decoded as a valid image.",
+                code="CORRUPT_IMAGE",
+                status_code=400,
+                hint="Ensure the file is an uncorrupted JPG, PNG, WEBP, or BMP image.",
+            ) from exc
+
+        with self._lock:
+            assert self.image_model is not None
+            probs = self.image_model.predict(tensor, verbose=0)[0]
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        prob_fake = float(probs[0])
+        prob_real = float(probs[1])
+        predicted_idx = int(np.argmax(probs))
+        label = CLASS_NAMES[predicted_idx]
+        confidence = round(max(prob_fake, prob_real) * 100, 2)
+
+        return {
+            "status": "success",
+            "media_type": "image",
+            "prediction": label.upper(),
+            "label": label.capitalize(),
+            "is_fake": label == "fake",
+            "confidence": confidence,
+            "probabilities": {
+                "fake": round(prob_fake * 100, 2),
+                "real": round(prob_real * 100, 2),
+            },
+            "inference_ms": elapsed_ms,
+            "metadata": {
+                "filename": safe_name,
+                "format": orig_format,
+                "dimensions": f"{orig_width} × {orig_height}",
+                "width": orig_width,
+                "height": orig_height,
+                "input_tensor": "128 × 128 × 3 RGB",
+                "file_size_bytes": len(payload),
+            },
+            "model_info": {
+                "name": "MobileNetV2 Visual Forensics",
+                "architecture": "MobileNetV2 + GlobalAvgPool + Dense(128) + Softmax(2)",
+                "benchmark_accuracy": 75.02,
+            },
+        }
+
+    def _decode_audio_to_mono(self, src_path: Path) -> tuple[np.ndarray, int, float]:
+        """Decode audio with librosa/soundfile, falling back to ffmpeg conversion if needed."""
+        try:
+            full_info_duration = float(librosa.get_duration(path=str(src_path)))
+        except Exception:
+            full_info_duration = 0.0
+
+        try:
+            audio, sr = librosa.load(str(src_path), sr=22050, duration=3.0, mono=True)
+            if audio is not None and len(audio) > 0:
+                actual_dur = full_info_duration if full_info_duration > 0 else float(len(audio) / sr)
+                return audio, int(sr), actual_dur
+        except Exception:
+            pass
+
+        if not self.ffmpeg_path:
+            raise ServiceError(
+                message="Could not decode this audio format with installed codecs.",
+                code="AUDIO_DECODE_FAILED",
+                status_code=400,
+                hint="Try uploading a standard WAV, FLAC, or MP3 audio file.",
+            )
+
+        converted_fd, converted_name = tempfile.mkstemp(suffix=".wav")
+        os.close(converted_fd)
+        converted_path = Path(converted_name)
+        try:
+            proc = subprocess.run(
+                [
+                    self.ffmpeg_path,
+                    "-y",
+                    "-i",
+                    str(src_path),
+                    "-t",
+                    "3",
+                    "-ar",
+                    "22050",
+                    "-ac",
+                    "1",
+                    str(converted_path),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode != 0 or not converted_path.exists():
+                raise ServiceError(
+                    message="Audio file appears corrupted or contains no readable audio stream.",
+                    code="CORRUPT_AUDIO",
+                    status_code=400,
+                    hint="Verify the file plays locally and re-upload in WAV, MP3, OGG, or M4A format.",
+                )
+            audio, sr = sf.read(str(converted_path), dtype="float32")
+            if audio.ndim > 1:
+                audio = np.mean(audio, axis=1)
+            dur = full_info_duration if full_info_duration > 0 else float(len(audio) / sr)
+            return np.asarray(audio, dtype=np.float32), int(sr), dur
+        finally:
+            converted_path.unlink(missing_ok=True)
+
+    def predict_audio(self, file_storage: FileStorage | None) -> dict[str, Any]:
+        """Extract 40 mean MFCC coefficients over 3s audio, scale, and classify Real vs Fake."""
+        self.load_models()
+        safe_name, ext, payload = self._validate_upload(
+            file_storage, ALLOWED_AUDIO_EXTENSIONS, MAX_AUDIO_BYTES, "audio"
+        )
+
+        started = time.perf_counter()
+        tmp_fd, tmp_name = tempfile.mkstemp(suffix=ext)
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+
+        try:
+            tmp_path.write_bytes(payload)
+            audio, sr, total_duration = self._decode_audio_to_mono(tmp_path)
+
+            if len(audio) < int(sr * 0.1):
+                raise ServiceError(
+                    message="Audio clip is shorter than 0.1 seconds.",
+                    code="AUDIO_TOO_SHORT",
+                    status_code=400,
+                    hint="Provide at least 0.5 to 3 seconds of spoken audio for accurate analysis.",
+                )
+
+            rms = float(np.sqrt(np.mean(np.square(audio))))
+            if rms < 1e-6:
+                raise ServiceError(
+                    message="Uploaded audio contains only silence.",
+                    code="SILENT_AUDIO",
+                    status_code=400,
+                    hint="Record or upload a clip with audible speech.",
+                )
+
+            mfcc_matrix = librosa.feature.mfcc(y=audio, sr=sr, n_mfcc=40)
+            mfcc_mean = np.mean(mfcc_matrix, axis=1)
+
+            if not np.all(np.isfinite(mfcc_mean)):
+                raise ServiceError(
+                    message="Audio produced non-finite acoustic features.",
+                    code="FEATURE_EXTRACTION_FAILED",
+                    status_code=400,
+                    hint="Try converting the file to standard PCM WAV and re-uploading.",
+                )
+
+            zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=audio)))
+            centroid = float(np.mean(librosa.feature.spectral_centroid(y=audio, sr=sr)))
+
+            with self._lock:
+                assert self.audio_scaler is not None
+                assert self.audio_model is not None
+                scaled_features = self.audio_scaler.transform(mfcc_mean.reshape(1, -1))
+                probs = self.audio_model.predict(scaled_features, verbose=0)[0]
+        except ServiceError:
+            raise
+        except Exception as exc:
+            raise ServiceError(
+                message=f"Unable to process audio file: {exc}",
+                code="AUDIO_PROCESSING_ERROR",
+                status_code=400,
+                hint="Ensure the file is a valid WAV, MP3, OGG, FLAC, M4A, or WebM recording.",
+            ) from exc
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        prob_fake = float(probs[0])
+        prob_real = float(probs[1])
+        predicted_idx = int(np.argmax(probs))
+        label = CLASS_NAMES[predicted_idx]
+        confidence = round(max(prob_fake, prob_real) * 100, 2)
+        analyzed_duration = round(min(3.0, len(audio) / sr), 2)
+
+        return {
+            "status": "success",
+            "media_type": "audio",
+            "prediction": label.upper(),
+            "label": label.capitalize(),
+            "is_fake": label == "fake",
+            "confidence": confidence,
+            "probabilities": {
+                "fake": round(prob_fake * 100, 2),
+                "real": round(prob_real * 100, 2),
+            },
+            "inference_ms": elapsed_ms,
+            "metadata": {
+                "filename": safe_name,
+                "format": ext.lstrip(".").upper(),
+                "sample_rate_hz": sr,
+                "analyzed_duration_sec": analyzed_duration,
+                "total_duration_sec": round(total_duration, 2),
+                "file_size_bytes": len(payload),
+                "input_tensor": "40 Mean MFCC Coefficients",
+            },
+            "telemetry": {
+                "rms_energy": round(rms, 4),
+                "zero_crossing_rate": round(zcr, 4),
+                "spectral_centroid_hz": round(centroid, 1),
+                "mfcc_bands": [round(float(v), 3) for v in mfcc_mean],
+                "scaled_z_scores": [round(float(v), 3) for v in scaled_features[0]],
+            },
+            "model_info": {
+                "name": "MFCC Acoustic Neural Classifier",
+                "architecture": "40 MFCC -> StandardScaler -> Dense(128, 64) + Softmax(2)",
+                "benchmark_accuracy": 98.63,
+            },
+        }
