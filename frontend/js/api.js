@@ -70,7 +70,7 @@
       formData.append("file", file, file.name);
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 90000);
+      const timer = setTimeout(() => controller.abort(), 120000);
 
       try {
         const response = await fetch(`${API_BASE}${endpoint}`, {
