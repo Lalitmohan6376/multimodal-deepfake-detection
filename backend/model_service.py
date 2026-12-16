@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import shutil
 import subprocess
@@ -9,9 +10,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Suppress verbose TensorFlow C++ INFO logs & minimize memory overhead before importing TensorFlow
+# Suppress verbose TensorFlow C++ INFO logs & minimize memory overhead on 512MB cloud instances
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -89,6 +92,23 @@ class DeepfakeModelService:
             self._tf = tf
         return self._tf
 
+    def _release_unused_model_if_constrained(self, keep: str) -> None:
+        """On low-RAM cloud containers (e.g. Render 512MB), keep only the active model in memory."""
+        if not (os.environ.get("RENDER") or os.environ.get("PORT")):
+            return
+        released = False
+        if keep != "image" and self.image_model is not None:
+            self.image_model = None
+            released = True
+        if keep != "audio" and self.audio_model is not None:
+            self.audio_model = None
+            self.audio_scaler = None
+            released = True
+        if released:
+            if self._tf is not None:
+                self._tf.keras.backend.clear_session()
+            gc.collect()
+
     def load_image_model(self) -> None:
         """Lazily load the image Keras model."""
         if self.image_model is not None:
@@ -97,10 +117,11 @@ class DeepfakeModelService:
             if self.image_model is not None:
                 return
             try:
+                self._release_unused_model_if_constrained(keep="image")
                 if not IMAGE_MODEL_PATH.exists():
                     raise FileNotFoundError(f"Required model artifact missing: {IMAGE_MODEL_PATH}")
                 tf = self._get_tf()
-                self.image_model = tf.keras.models.load_model(IMAGE_MODEL_PATH)
+                self.image_model = tf.keras.models.load_model(IMAGE_MODEL_PATH, compile=False)
                 self._load_error = None
             except Exception as exc:
                 self._load_error = str(exc)
@@ -121,11 +142,12 @@ class DeepfakeModelService:
             try:
                 import joblib
 
+                self._release_unused_model_if_constrained(keep="audio")
                 for required_path in (AUDIO_MODEL_PATH, AUDIO_SCALER_PATH):
                     if not required_path.exists():
                         raise FileNotFoundError(f"Required model artifact missing: {required_path}")
                 tf = self._get_tf()
-                self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
+                self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH, compile=False)
                 self.audio_scaler = joblib.load(AUDIO_SCALER_PATH)
                 self._load_error = None
             except Exception as exc:
@@ -269,7 +291,7 @@ class DeepfakeModelService:
 
         with self._lock:
             assert self.image_model is not None
-            probs = self.image_model.predict(tensor, verbose=0)[0]
+            probs = self.image_model(tensor, training=False).numpy()[0]
 
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         prob_fake = float(probs[0])
@@ -423,7 +445,7 @@ class DeepfakeModelService:
                 assert self.audio_scaler is not None
                 assert self.audio_model is not None
                 scaled_features = self.audio_scaler.transform(mfcc_mean.reshape(1, -1))
-                probs = self.audio_model.predict(scaled_features, verbose=0)[0]
+                probs = self.audio_model(scaled_features.astype(np.float32), training=False).numpy()[0]
         except ServiceError:
             raise
         except Exception as exc:
