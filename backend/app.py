@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -7,12 +8,20 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 
-from model_service import (
-    ALLOWED_AUDIO_EXTENSIONS,
-    ALLOWED_IMAGE_EXTENSIONS,
-    DeepfakeModelService,
-    ServiceError,
-)
+try:
+    from model_service import (
+        ALLOWED_AUDIO_EXTENSIONS,
+        ALLOWED_IMAGE_EXTENSIONS,
+        DeepfakeModelService,
+        ServiceError,
+    )
+except ImportError:
+    from backend.model_service import (
+        ALLOWED_AUDIO_EXTENSIONS,
+        ALLOWED_IMAGE_EXTENSIONS,
+        DeepfakeModelService,
+        ServiceError,
+    )
 
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -157,7 +166,9 @@ def api_predict_unified() -> tuple[Response, int]:
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    host = "0.0.0.0" if os.environ.get("PORT") or os.environ.get("RENDER") else "127.0.0.1"
     print("Initializing Deepfake Detection models...")
     service.load_models()
-    print("Models loaded and warmed up. Starting Flask server on http://127.0.0.1:5000")
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    print(f"Models loaded and warmed up. Starting Flask server on http://{host}:{port}")
+    app.run(host=host, port=port, debug=False, threaded=True)

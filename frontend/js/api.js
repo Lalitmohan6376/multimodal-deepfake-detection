@@ -9,10 +9,11 @@
       return "http://127.0.0.1:5000";
     }
     const { hostname, port } = global.location;
-    if ((hostname === "127.0.0.1" || hostname === "localhost") && port === "5000") {
-      return "";
+    const isLocalHost = hostname === "127.0.0.1" || hostname === "localhost";
+    if (isLocalHost && port && port !== "5000") {
+      return "http://127.0.0.1:5000";
     }
-    return "http://127.0.0.1:5000";
+    return "";
   }
 
   class VerificationError extends Error {
