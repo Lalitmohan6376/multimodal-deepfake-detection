@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import os
 import shutil
 import subprocess
@@ -13,7 +14,6 @@ from typing import Any
 # Suppress verbose TensorFlow C++ INFO logs & minimize memory overhead on 512MB cloud instances
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
-os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
@@ -328,21 +328,117 @@ class DeepfakeModelService:
             },
         }
 
+    @staticmethod
+    def _slaney_mel_filterbank(
+        sr: int = 22050, n_fft: int = 2048, n_mels: int = 128
+    ) -> np.ndarray:
+        """Build Slaney-normalized Mel filterbank matching librosa defaults."""
+        fmin = 0.0
+        fmax = sr / 2.0
+        f_sp = 200.0 / 3.0
+        min_log_hz = 1000.0
+        min_log_mel = min_log_hz / f_sp
+        logstep = math.log(6.4) / 27.0
+
+        def hz_to_mel(freqs: np.ndarray) -> np.ndarray:
+            mels = freqs / f_sp
+            mask = freqs >= min_log_hz
+            return np.where(
+                mask,
+                min_log_mel + np.log(np.maximum(freqs, 1e-12) / min_log_hz) / logstep,
+                mels,
+            )
+
+        def mel_to_hz(mels: np.ndarray) -> np.ndarray:
+            freqs = f_sp * mels
+            mask = mels >= min_log_mel
+            return np.where(
+                mask, min_log_hz * np.exp(logstep * (mels - min_log_mel)), freqs
+            )
+
+        edges = mel_to_hz(
+            np.linspace(
+                float(hz_to_mel(np.array([fmin]))[0]),
+                float(hz_to_mel(np.array([fmax]))[0]),
+                n_mels + 2,
+            )
+        )
+        fftfreqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        fdiff = np.diff(edges)
+        ramps = np.subtract.outer(edges, fftfreqs)
+        weights = np.zeros((n_mels, len(fftfreqs)), dtype=np.float64)
+        for i in range(n_mels):
+            lower = -ramps[i] / fdiff[i]
+            upper = ramps[i + 2] / fdiff[i + 1]
+            weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+
+        enorm = 2.0 / (edges[2 : n_mels + 2] - edges[:n_mels])
+        weights *= enorm[:, np.newaxis]
+        return weights.astype(np.float32)
+
+    def _extract_audio_features(
+        self, audio: np.ndarray, sr: int = 22050, n_mfcc: int = 40
+    ) -> tuple[np.ndarray, float, float]:
+        """Compute 40 mean MFCCs, zero-crossing rate, and spectral centroid without Numba."""
+        import scipy.fft
+
+        n_fft = 2048
+        hop_length = 512
+        y = np.asarray(audio, dtype=np.float32)
+        y_pad = np.pad(y, n_fft // 2, mode="constant")
+        win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+        n_frames = 1 + (len(y_pad) - n_fft) // hop_length
+        strides = (y_pad.strides[0] * hop_length, y_pad.strides[0])
+        frames = np.lib.stride_tricks.as_strided(
+            y_pad, shape=(n_frames, n_fft), strides=strides
+        )
+
+        stft_mag = np.abs(np.fft.rfft(frames * win, axis=1)).T.astype(np.float32)
+        stft_pow = stft_mag**2
+
+        mel_basis = self._slaney_mel_filterbank(sr=sr, n_fft=n_fft, n_mels=128)
+        mel_spec = np.dot(mel_basis, stft_pow)
+        log_spec = 10.0 * np.log10(np.maximum(1e-10, mel_spec))
+        log_spec = np.maximum(log_spec, log_spec.max() - 80.0)
+
+        mfcc_matrix = scipy.fft.dct(log_spec, axis=0, type=2, norm="ortho")[:n_mfcc]
+        mfcc_mean = np.mean(mfcc_matrix, axis=1)
+
+        # Zero-crossing rate & spectral centroid for UI telemetry
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(frames), axis=1))))
+        fftfreqs = np.fft.rfftfreq(n_fft, d=1.0 / sr).astype(np.float32)
+        mag_sum = np.maximum(1e-10, np.sum(stft_mag, axis=0))
+        centroid = float(np.mean(np.sum(fftfreqs[:, None] * stft_mag, axis=0) / mag_sum))
+
+        return mfcc_mean, zcr, centroid
+
     def _decode_audio_to_mono(self, src_path: Path) -> tuple[np.ndarray, int, float]:
-        """Decode audio with librosa/soundfile, falling back to ffmpeg conversion if needed."""
-        import librosa
+        """Decode up to 3.0s audio to 22050Hz mono using soundfile+scipy, or ffmpeg fallback."""
+        import scipy.signal
         import soundfile as sf
 
+        target_sr = 22050
+        full_info_duration = 0.0
         try:
-            full_info_duration = float(librosa.get_duration(path=str(src_path)))
-        except Exception:
-            full_info_duration = 0.0
-
-        try:
-            audio, sr = librosa.load(str(src_path), sr=22050, duration=3.0, mono=True)
+            info = sf.info(str(src_path))
+            full_info_duration = float(info.duration)
+            max_frames = max(1, int(info.samplerate * 3.0))
+            audio, orig_sr = sf.read(str(src_path), frames=max_frames, dtype="float32")
             if audio is not None and len(audio) > 0:
-                actual_dur = full_info_duration if full_info_duration > 0 else float(len(audio) / sr)
-                return audio, int(sr), actual_dur
+                if audio.ndim > 1:
+                    audio = np.mean(audio, axis=1)
+                audio = np.asarray(audio, dtype=np.float32)
+                if orig_sr != target_sr:
+                    g = math.gcd(target_sr, int(orig_sr))
+                    audio = scipy.signal.resample_poly(
+                        audio, target_sr // g, int(orig_sr) // g
+                    ).astype(np.float32)
+                actual_dur = (
+                    full_info_duration
+                    if full_info_duration > 0
+                    else float(len(audio) / target_sr)
+                )
+                return audio, target_sr, actual_dur
         except Exception:
             pass
 
@@ -351,7 +447,7 @@ class DeepfakeModelService:
                 message="Could not decode this audio format with installed codecs.",
                 code="AUDIO_DECODE_FAILED",
                 status_code=400,
-                hint="Try uploading a standard WAV, FLAC, or MP3 audio file.",
+                hint="Try uploading a standard WAV, FLAC, OGG, or MP3 audio file.",
             )
 
         converted_fd, converted_name = tempfile.mkstemp(suffix=".wav")
@@ -367,7 +463,7 @@ class DeepfakeModelService:
                     "-t",
                     "3",
                     "-ar",
-                    "22050",
+                    str(target_sr),
                     "-ac",
                     "1",
                     str(converted_path),
@@ -395,7 +491,6 @@ class DeepfakeModelService:
     def predict_audio(self, file_storage: FileStorage | None) -> dict[str, Any]:
         """Extract 40 mean MFCC coefficients over 3s audio, scale, and classify Real vs Fake."""
         self.load_audio_model()
-        import librosa
 
         safe_name, ext, payload = self._validate_upload(
             file_storage, ALLOWED_AUDIO_EXTENSIONS, MAX_AUDIO_BYTES, "audio"
@@ -427,8 +522,7 @@ class DeepfakeModelService:
                     hint="Record or upload a clip with audible speech.",
                 )
 
-            mfcc_matrix = librosa.feature.mfcc(y=audio, sr=sr, n_mfcc=40)
-            mfcc_mean = np.mean(mfcc_matrix, axis=1)
+            mfcc_mean, zcr, centroid = self._extract_audio_features(audio, sr=sr, n_mfcc=40)
 
             if not np.all(np.isfinite(mfcc_mean)):
                 raise ServiceError(
@@ -437,9 +531,6 @@ class DeepfakeModelService:
                     status_code=400,
                     hint="Try converting the file to standard PCM WAV and re-uploading.",
                 )
-
-            zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=audio)))
-            centroid = float(np.mean(librosa.feature.spectral_centroid(y=audio, sr=sr)))
 
             with self._lock:
                 assert self.audio_scaler is not None
