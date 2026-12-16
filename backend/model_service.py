@@ -9,14 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Suppress verbose TensorFlow C++ INFO logs before importing TensorFlow
+# Suppress verbose TensorFlow C++ INFO logs & minimize memory overhead before importing TensorFlow
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
-import joblib
-import librosa
 import numpy as np
-import soundfile as sf
-import tensorflow as tf
 from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
@@ -73,55 +70,99 @@ class DeepfakeModelService:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._loaded = False
+        self._tf: Any = None
         self._load_error: str | None = None
-        self.image_model: tf.keras.Model | None = None
-        self.audio_model: tf.keras.Model | None = None
+        self.image_model: Any = None
+        self.audio_model: Any = None
         self.audio_scaler: Any = None
         self.ffmpeg_path: str | None = _find_ffmpeg()
 
-    def load_models(self) -> None:
-        """Load both Keras models and the audio StandardScaler, then warm them up."""
-        if self._loaded:
+    def _get_tf(self) -> Any:
+        if self._tf is None:
+            import tensorflow as tf
+
+            try:
+                tf.config.threading.set_intra_op_parallelism_threads(1)
+                tf.config.threading.set_inter_op_parallelism_threads(1)
+            except RuntimeError:
+                pass
+            self._tf = tf
+        return self._tf
+
+    def load_image_model(self) -> None:
+        """Lazily load the image Keras model."""
+        if self.image_model is not None:
             return
         with self._lock:
-            if self._loaded:
+            if self.image_model is not None:
                 return
             try:
-                for required_path in (IMAGE_MODEL_PATH, AUDIO_MODEL_PATH, AUDIO_SCALER_PATH):
-                    if not required_path.exists():
-                        raise FileNotFoundError(f"Required model artifact missing: {required_path}")
-
+                if not IMAGE_MODEL_PATH.exists():
+                    raise FileNotFoundError(f"Required model artifact missing: {IMAGE_MODEL_PATH}")
+                tf = self._get_tf()
                 self.image_model = tf.keras.models.load_model(IMAGE_MODEL_PATH)
-                self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
-                self.audio_scaler = joblib.load(AUDIO_SCALER_PATH)
-
-                # Warm up graphs so the first API request has low latency
-                self.image_model.predict(np.zeros((1, 128, 128, 3), dtype=np.float32), verbose=0)
-                self.audio_model.predict(np.zeros((1, 40), dtype=np.float32), verbose=0)
-
-                self._loaded = True
                 self._load_error = None
             except Exception as exc:
                 self._load_error = str(exc)
                 raise ServiceError(
-                    message=f"Failed to initialize deepfake detection models: {exc}",
+                    message=f"Failed to initialize image detection model: {exc}",
                     code="MODEL_LOAD_FAILED",
                     status_code=500,
                     hint="Verify that files inside the 'models/' directory are intact.",
                 ) from exc
 
+    def load_audio_model(self) -> None:
+        """Lazily load the audio Keras model and StandardScaler."""
+        if self.audio_model is not None and self.audio_scaler is not None:
+            return
+        with self._lock:
+            if self.audio_model is not None and self.audio_scaler is not None:
+                return
+            try:
+                import joblib
+
+                for required_path in (AUDIO_MODEL_PATH, AUDIO_SCALER_PATH):
+                    if not required_path.exists():
+                        raise FileNotFoundError(f"Required model artifact missing: {required_path}")
+                tf = self._get_tf()
+                self.audio_model = tf.keras.models.load_model(AUDIO_MODEL_PATH)
+                self.audio_scaler = joblib.load(AUDIO_SCALER_PATH)
+                self._load_error = None
+            except Exception as exc:
+                self._load_error = str(exc)
+                raise ServiceError(
+                    message=f"Failed to initialize audio detection model: {exc}",
+                    code="MODEL_LOAD_FAILED",
+                    status_code=500,
+                    hint="Verify that files inside the 'models/' directory are intact.",
+                ) from exc
+
+    def load_models(self) -> None:
+        """Load both Keras models and the audio StandardScaler."""
+        self.load_image_model()
+        self.load_audio_model()
+
     def health_status(self) -> dict[str, Any]:
-        """Return model readiness and supported format metadata."""
+        """Return lightweight server readiness and artifact status without blocking on heavy imports."""
+        image_artifact_ok = IMAGE_MODEL_PATH.exists()
+        audio_artifact_ok = AUDIO_MODEL_PATH.exists() and AUDIO_SCALER_PATH.exists()
+        all_artifacts_ok = image_artifact_ok and audio_artifact_ok
+        models_loaded = (
+            self.image_model is not None
+            and self.audio_model is not None
+            and self.audio_scaler is not None
+        )
         return {
-            "status": "ready" if self._loaded else "error",
-            "models_loaded": self._loaded,
+            "status": "ready" if all_artifacts_ok else "error",
+            "artifacts_available": all_artifacts_ok,
+            "models_loaded": models_loaded,
             "load_error": self._load_error,
-            "tensorflow_version": tf.__version__,
+            "tensorflow_version": self._tf.__version__ if self._tf is not None else "lazy",
             "ffmpeg_available": bool(self.ffmpeg_path),
             "models": {
                 "image": {
                     "loaded": self.image_model is not None,
+                    "artifact_present": image_artifact_ok,
                     "artifact": IMAGE_MODEL_PATH.name,
                     "input_shape": [128, 128, 3],
                     "supported_extensions": sorted(ALLOWED_IMAGE_EXTENSIONS),
@@ -129,6 +170,7 @@ class DeepfakeModelService:
                 },
                 "audio": {
                     "loaded": self.audio_model is not None and self.audio_scaler is not None,
+                    "artifact_present": audio_artifact_ok,
                     "artifact": AUDIO_MODEL_PATH.name,
                     "scaler": AUDIO_SCALER_PATH.name,
                     "input_features": 40,
@@ -190,7 +232,7 @@ class DeepfakeModelService:
 
     def predict_image(self, file_storage: FileStorage | None) -> dict[str, Any]:
         """Preprocess an uploaded image to 128x128 RGB [0, 255] and classify Real vs Fake."""
-        self.load_models()
+        self.load_image_model()
         safe_name, ext, payload = self._validate_upload(
             file_storage, ALLOWED_IMAGE_EXTENSIONS, MAX_IMAGE_BYTES, "image"
         )
@@ -266,6 +308,9 @@ class DeepfakeModelService:
 
     def _decode_audio_to_mono(self, src_path: Path) -> tuple[np.ndarray, int, float]:
         """Decode audio with librosa/soundfile, falling back to ffmpeg conversion if needed."""
+        import librosa
+        import soundfile as sf
+
         try:
             full_info_duration = float(librosa.get_duration(path=str(src_path)))
         except Exception:
@@ -327,7 +372,9 @@ class DeepfakeModelService:
 
     def predict_audio(self, file_storage: FileStorage | None) -> dict[str, Any]:
         """Extract 40 mean MFCC coefficients over 3s audio, scale, and classify Real vs Fake."""
-        self.load_models()
+        self.load_audio_model()
+        import librosa
+
         safe_name, ext, payload = self._validate_upload(
             file_storage, ALLOWED_AUDIO_EXTENSIONS, MAX_AUDIO_BYTES, "audio"
         )

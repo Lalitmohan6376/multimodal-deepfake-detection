@@ -30,7 +30,16 @@ FRONTEND_DIR = BACKEND_DIR.parent / "frontend"
 app = Flask(__name__, static_folder=str(FRONTEND_DIR), static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024
 
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": "*",
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type"],
+        }
+    },
+)
 
 service = DeepfakeModelService()
 
@@ -104,12 +113,8 @@ def serve_frontend() -> Response:
 
 @app.route("/api/health", methods=["GET"])
 def api_health() -> tuple[Response, int]:
-    try:
-        service.load_models()
-    except ServiceError:
-        pass
     status = service.health_status()
-    http_code = 200 if status["models_loaded"] else 503
+    http_code = 200 if status["artifacts_available"] else 503
     return jsonify(status), http_code
 
 

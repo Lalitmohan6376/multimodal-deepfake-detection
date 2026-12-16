@@ -1,19 +1,30 @@
 /**
  * VeriSight AI Verification Service
- * Connects to Flask inference endpoints when available, with a graceful
- * simulated fallback if the standalone frontend is previewed without a server.
+ * Routes requests automatically across:
+ *  - Local Flask dev (`127.0.0.1:5000`) -> same-origin
+ *  - Local standalone frontend (`127.0.0.1:5173`) -> `http://127.0.0.1:5000`
+ *  - Render backend host (`*.onrender.com`) -> same-origin
+ *  - Vercel / external frontend host (`*.vercel.app`, etc.) -> Render backend URL
  */
 (function (global) {
+  const PRODUCTION_API_URL = "https://multimodal-deepfake-detection-y02s.onrender.com";
+
   function resolveApiBase() {
+    if (typeof global.VERISIGHT_API_BASE === "string" && global.VERISIGHT_API_BASE.trim()) {
+      return global.VERISIGHT_API_BASE.trim().replace(/\/+$/, "");
+    }
     if (global.location.protocol === "file:") {
       return "http://127.0.0.1:5000";
     }
     const { hostname, port } = global.location;
     const isLocalHost = hostname === "127.0.0.1" || hostname === "localhost";
-    if (isLocalHost && port && port !== "5000") {
-      return "http://127.0.0.1:5000";
+    if (isLocalHost) {
+      return port === "5000" ? "" : "http://127.0.0.1:5000";
     }
-    return "";
+    if (hostname.endsWith(".onrender.com")) {
+      return "";
+    }
+    return PRODUCTION_API_URL;
   }
 
   class VerificationError extends Error {
@@ -25,6 +36,15 @@
   }
 
   const API_BASE = resolveApiBase();
+
+  // Warm up backend & models silently on page load (helps avoid cold-start delay)
+  function warmUpBackend() {
+    try {
+      fetch(`${API_BASE}/api/health`, { method: "GET", mode: "cors" }).catch(() => {});
+    } catch {
+      // Ignore silent warmup errors
+    }
+  }
 
   async function runSimulatedFallback(mode, file) {
     const seed = (file?.size || 1024) + (file?.name?.length || 7);
@@ -38,8 +58,11 @@
     };
   }
 
+  warmUpBackend();
+
   global.VeriSightAPI = {
     VerificationError,
+    baseUrl: API_BASE,
 
     async analyze(mode, file) {
       const endpoint = mode === "audio" ? "/api/predict/audio" : "/api/predict/image";
@@ -47,11 +70,12 @@
       formData.append("file", file, file.name);
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 30000);
+      const timer = setTimeout(() => controller.abort(), 90000);
 
       try {
         const response = await fetch(`${API_BASE}${endpoint}`, {
           method: "POST",
+          mode: "cors",
           body: formData,
           signal: controller.signal,
         });
@@ -73,7 +97,7 @@
         if (err instanceof VerificationError && !err.isNetworkError) {
           throw err;
         }
-        // Seamless simulated fallback if backend server isn't started yet
+        // Fallback if backend is unreachable
         return runSimulatedFallback(mode, file);
       } finally {
         clearTimeout(timer);
